@@ -35,19 +35,19 @@ jobs:
           printf '%s\n' "$(dirname "$SDKMANAGER")" "$SDK/platform-tools" "$SDK/emulator" >> "$GITHUB_PATH"
           "$SDKMANAGER" --version
           "$SDKMANAGER" --sdk_root="$SDK" 'platform-tools' 'emulator' 'system-images;android-34;google_apis_playstore;x86_64'
-          export ANDROID_USER_HOME="$RUNNER_TEMP/android-test-user"
-          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
-          export ANDROID_SDK_HOME="$ANDROID_USER_HOME"
-          mkdir -p "$ANDROID_AVD_HOME"
-          printf '%s\n' "ANDROID_USER_HOME=$ANDROID_USER_HOME" "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" "ANDROID_SDK_HOME=$ANDROID_SDK_HOME" >> "$GITHUB_ENV"
-          printf 'no\n' | "$AVDMANAGER" create avd --force --name release-check --package 'system-images;android-34;google_apis_playstore;x86_64' --path "$ANDROID_AVD_HOME/release-check.avd"
+          # Ubuntu 24.04's avdmanager and emulator resolve the AVD directory differently.
+          # Let the SDK choose its own location, then use the exact .ini directory.
+          unset ANDROID_AVD_HOME ANDROID_USER_HOME ANDROID_SDK_HOME
+          printf 'no\n' | "$AVDMANAGER" create avd --force --name release-check --package 'system-images;android-34;google_apis_playstore;x86_64'
           "$AVDMANAGER" list avd
-          if [[ ! -f "$ANDROID_AVD_HOME/release-check.ini" ]]; then
-            ini="$(find "$ANDROID_USER_HOME" "$HOME/.android" -name release-check.ini -print -quit 2>/dev/null || true)"
-            if [[ -n "$ini" ]]; then cp "$ini" "$ANDROID_AVD_HOME/release-check.ini"; fi
+          ini="$(find "$HOME" -maxdepth 7 -name release-check.ini -type f -print -quit 2>/dev/null || true)"
+          if [[ -z "$ini" && -n "${XDG_CONFIG_HOME:-}" ]]; then
+            ini="$(find "$XDG_CONFIG_HOME" -maxdepth 5 -name release-check.ini -type f -print -quit 2>/dev/null || true)"
           fi
-          test -f "$ANDROID_AVD_HOME/release-check.ini"
-          cat "$ANDROID_AVD_HOME/release-check.ini"
+          test -n "$ini" && test -f "$ini"
+          export ANDROID_AVD_HOME="$(dirname "$ini")"
+          printf '%s\n' "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          cat "$ini"
           "$SDK/emulator/emulator" -list-avds | grep -Fx release-check
           "$SDK/emulator/emulator" -accel-check
           adb start-server
@@ -128,6 +128,7 @@ jobs:
           path: evidence/
           retention-days: 1
           if-no-files-found: ignore
+
 
 
 
