@@ -1,0 +1,105 @@
+name: Signed Android APK smoke test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Decrypt authenticated test payloads only inside the ephemeral runner
+        env:
+          APK_TEST_KEY: ${{ secrets.APK_TEST_KEY }}
+        run: node decrypt.cjs
+      - name: Verify the exact market APKs
+        run: |
+          echo '48d300ddfc4dbdc7f0a0027b20a244fb4b1a91f7b58e9eb9273c904446f0f2ba  old.apk' | sha256sum -c
+          echo '5e62d6df7d2c4c08728f436fdb9fc9183047d81ee10f0928c1b9409bb8e4dada  new.apk' | sha256sum -c
+      - name: Set up Android 14
+        run: |
+          set -euxo pipefail
+          test -c /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          sdkmanager 'platform-tools' 'emulator' 'system-images;android-34;google_apis_playstore;x86_64'
+          echo no | avdmanager create avd --force --name release-check --package 'system-images;android-34;google_apis_playstore;x86_64' --device pixel_5
+          nohup emulator -avd release-check -no-window -gpu swiftshader_indirect -no-audio -no-snapshot -no-boot-anim -no-metrics -accel on > /tmp/emu.log 2>&1 &
+      - name: Install original and upgrade to the new signed release
+        run: |
+          set -euxo pipefail
+          timeout 240 adb wait-for-device
+          for i in {1..60}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 4
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell input keyevent 82
+          adb shell pm path com.android.chrome
+          adb install old.apk
+          adb shell dumpsys package ir.panjerehyab.twa | grep -E 'versionCode=|versionName='
+          adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionCode=1 '
+          adb install -r new.apk
+          adb shell dumpsys package ir.panjerehyab.twa | grep -E 'versionCode=|versionName='
+          adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionCode=2 '
+          adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionName=1.0.0.1'
+          echo 'INSTALL AND UPGRADE PASS' >> "$GITHUB_STEP_SUMMARY"
+      - name: Launch exact signed app and collect TWA runtime evidence
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          adb logcat -c
+          adb shell am start -W -n ir.panjerehyab.twa/.LauncherActivity
+          sleep 20
+          adb shell uiautomator dump /sdcard/initial.xml || true
+          adb pull /sdcard/initial.xml evidence/initial.xml || true
+          adb exec-out screencap -p > evidence/initial.png
+          # Never sign in or accept terms. Continue only on a clearly labeled optional dismiss control.
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET, re, subprocess, pathlib
+          p=pathlib.Path('evidence/initial.xml')
+          if p.exists():
+              for n in ET.parse(p).getroot().iter('node'):
+                  label=n.get('text','').strip()
+                  if label in {'Skip','Not now','No thanks','No, thanks','Got it'} and n.get('package')=='com.android.chrome':
+                      b=list(map(int,re.findall(r'\d+',n.get('bounds',''))))
+                      if len(b)==4:
+                          subprocess.run(['adb','shell','input','tap',str((b[0]+b[2])//2),str((b[1]+b[3])//2)],check=True)
+                          break
+          PY
+          sleep 30
+          adb shell uiautomator dump /sdcard/final.xml || true
+          adb pull /sdcard/final.xml evidence/final.xml || true
+          adb exec-out screencap -p > evidence/final.png
+          adb shell dumpsys activity activities | grep -Ei 'panjerehyab|CustomTabActivity|TrustedWebActivity|mResumedActivity' > evidence/activities.txt || true
+          adb logcat -d | grep -Ei 'panjerehyab|OriginVerifier|TrustedWebActivity|DigitalAssetLinks|FATAL EXCEPTION' | tail -n 150 > evidence/twa-log.txt || true
+          cat evidence/activities.txt evidence/twa-log.txt
+          curl --fail --max-time 25 -sS https://panjerehyab.com/.well-known/assetlinks.json > evidence/assetlinks.json || true
+          echo 'Runtime screens require inspection; successful installation alone does not establish a trusted full-screen launch.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Fresh install of the same candidate
+        if: success()
+        run: |
+          adb uninstall ir.panjerehyab.twa
+          adb install new.apk
+          adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionCode=2 '
+          adb shell am start -W -n ir.panjerehyab.twa/.LauncherActivity
+          sleep 20
+          adb exec-out screencap -p > evidence/fresh.png
+          adb shell uiautomator dump /sdcard/fresh.xml || true
+          adb pull /sdcard/fresh.xml evidence/fresh.xml || true
+          echo 'FRESH INSTALL PASS' >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove decrypted files
+        if: always()
+        run: rm -f old.apk new.apk
+      - name: Retain limited runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-evidence
+          path: evidence/
+          retention-days: 1
+          if-no-files-found: ignore
+
+
