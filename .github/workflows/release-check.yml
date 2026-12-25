@@ -78,7 +78,21 @@ jobs:
           adb shell dumpsys package ir.panjerehyab.twa | grep -E 'versionCode=|versionName='
           adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionCode=3 '
           adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionName=1.0.0.2'
-          python3 capture-launcher.py upgraded
+          python3 capture-launcher.py upgraded-immediate
+          sleep 25
+          python3 capture-launcher.py upgraded-after-wait
+          # Keep the new APK installed. Reboot only this disposable emulator to invalidate system icon caches.
+          adb reboot
+          timeout 90 adb wait-for-device
+          for i in {1..60}; do
+            if [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then break; fi
+            sleep 3
+          done
+          test "$(timeout 10 adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell input keyevent 82
+          adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionCode=3 '
+          adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionName=1.0.0.2'
+          python3 capture-launcher.py upgraded-after-reboot
           echo 'INSTALL AND UPGRADE PASS' >> "$GITHUB_STEP_SUMMARY"
       - name: Launch exact signed app and collect TWA runtime evidence
         env:
@@ -142,12 +156,18 @@ jobs:
         if: success()
         run: |
           adb uninstall ir.panjerehyab.twa
+          sleep 4
+          python3 dismiss-keep-data.py after-uninstall
           adb install new.apk
           python3 capture-launcher.py fresh
           adb shell dumpsys package ir.panjerehyab.twa | grep -q 'versionCode=3 '
           adb shell am start -W -n ir.panjerehyab.twa/.LauncherActivity
           sleep 20
+          python3 dismiss-keep-data.py fresh-after-launch
+          adb shell am start -W -n ir.panjerehyab.twa/.LauncherActivity
+          sleep 12
           adb exec-out screencap -p > evidence/fresh.png
+          adb shell pm get-app-links ir.panjerehyab.twa > evidence/fresh-app-links.txt || true
           adb shell uiautomator dump /sdcard/fresh.xml || true
           adb pull /sdcard/fresh.xml evidence/fresh.xml || true
           echo 'FRESH INSTALL PASS' >> "$GITHUB_STEP_SUMMARY"
